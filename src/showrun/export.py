@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import List
 
+from .engine import redact
 from .model import Demo
 from .player import _strip_ansi
 
@@ -23,10 +24,10 @@ def to_markdown(demo: Demo, include_hidden: bool = False, include_output: bool =
             label = " (hidden)" if step.hidden else (" (background)" if step.background else "")
             if label:
                 out.append(f"*{label.strip(' ()')}:*")
-            out += ["```bash", step.run.rstrip(), "```", ""]
+            out += ["```bash", redact(step.run, demo.settings).rstrip(), "```", ""]
             sample = step.output if not step.execute else step.recorded_output
             if include_output and sample:
-                out += ["```text", _strip_ansi(sample).rstrip(), "```", ""]
+                out += ["```text", redact(_strip_ansi(sample), demo.settings).rstrip(), "```", ""]
         if step.wait_for:
             out += [f"_Wait until `{step.wait_for}` succeeds._", ""]
     if demo.cleanup and include_hidden:
@@ -41,7 +42,9 @@ def to_script(demo: Demo) -> str:
     for step in demo.steps:
         if step.say:
             out += ["", "# " + step.say.strip().replace("\n", "\n# ")]
-        if step.run and step.execute:
+        if step.run and step.execute and step.retry:
+            out.append(f"until {{ {step.run.rstrip()}\n}}; do sleep {step.retry_every:g}; done")
+        elif step.run and step.execute:
             out.append(step.run.rstrip() + (" &" if step.background else ""))
         if step.wait_for:
             out.append(f"until {step.wait_for} >/dev/null 2>&1; do sleep 0.5; done")

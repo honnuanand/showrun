@@ -114,7 +114,11 @@ class Shell:
         self._seq = getattr(self, "_seq", 0) + 1
         seq = self._seq
         marker_re = re.compile(r"\r?\n?__SR_" + self.token + "_" + str(seq) + r"_(\d+)__\r?\n")
-        marker_cmd = f"printf '\\n__SR_{self.token}_{seq}_%d__\\n' \"$?\"\n"
+        # The marker line also turns terminal echo back off: programs that reset the tty
+        # (stty sane, some prompts and installers) would otherwise make every later command
+        # appear in the output, along with these marker lines.
+        marker_cmd = (f"__sr_rc=$?; stty -echo 2>/dev/null; "
+                      f"printf '\\n__SR_{self.token}_{seq}_%d__\\n' \"$__sr_rc\"\n")
         self.child.send(command.rstrip("\n") + "\n")
         self.child.send(marker_cmd)
 
