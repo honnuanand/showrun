@@ -114,9 +114,9 @@ steps:
 """)
     out, p, fails = play(d)
     assert "▶ ERROR boom" in out
-    assert fails == 1
-    assert any("didn't match" in w for w in p.warnings)
-    assert any("exited with 2" in w for w in p.warnings)
+    assert fails == 2  # a missed expect_output counts as a failure too
+    assert any("output missing" in w for w in p.warnings)
+    assert any("exit 2" in w for w in p.warnings)
 
 
 def test_offline_uses_recorded_output():
@@ -225,3 +225,173 @@ def test_mcp_tools(tmp_path):
     cast = tmp_path / "d.cast"
     assert m.render_demo(str(cast), path=str(path), delay=0)["ok"]
     assert "from-mcp" in m.read_cast(str(cast))
+
+
+# ---------------------------------------------------------------- flow primitives
+def test_retry_until_output_matches():
+    d = demo("""
+steps:
+  - run: n=$(( ${n:-0} + 1 )); echo "attempt $n"; [ $n -ge 3 ] && echo READY
+    expect_output: READY
+    retry: 30
+    retry_every: 0.01
+""")
+    out, p, fails = play(d)
+    assert fails == 0
+    assert "attempt 3" in out and "attempt 1" not in out  # only the final attempt is shown
+    r = rehearse(d)
+    assert r[0].status == "ok" and "(attempt 3)" in r[0].label
+
+
+def test_retry_gives_up():
+    d = demo("steps:\n  - run: echo nope\n    expect_output: READY\n    retry: 0.2\n    retry_every: 0.05\n")
+    r = rehearse(d)
+    assert r[0].status == "fail" and "still failing" in r[0].detail
+
+
+def test_capture_exports_for_later_steps():
+    d = demo("""
+steps:
+  - run: printf 'Service ready\\nhttps://hello.example.test\\n'
+    capture: URL
+  - run: "printf 'id: abc-123 (live)\\\\n'"
+    capture: {ID: 'id: (\\S+)'}
+  - run: echo "url=$URL id=$ID"
+    expect_output: url=https://hello.example.test id=abc-123
+""")
+    assert all(x.status == "ok" for x in rehearse(d))
+    out, _, fails = play(d)
+    assert fails == 0 and "url=https://hello.example.test id=abc-123" in out
+    assert "↳ saved as $URL" in out and "↳ saved as $ID" in out
+
+
+def test_capture_offline_uses_recorded_output():
+    d = demo("""
+steps:
+  - run: some-live-command
+    capture: URL
+    recorded_output: https://recorded.example.test
+  - run: echo "$URL" > /dev/null
+    hidden: true
+""")
+    out, p, fails = play(d, offline=True)
+    assert fails == 0 and "https://recorded.example.test" in out
+
+
+def test_requires_blocks_everything(tmp_path):
+    marker = tmp_path / "ran"
+    d = demo(f"""
+requires:
+  - env: SHOWRUN_TEST_SURELY_UNSET
+  - run: "false"
+    message: the sandbox project isn't selected
+setup: [touch {marker}-setup]
+cleanup: [touch {marker}-cleanup]
+steps: [touch {marker}-step]
+""")
+    r = rehearse(d)
+    assert [x.status for x in r] == ["fail", "fail"]
+    assert "$SHOWRUN_TEST_SURELY_UNSET must be set" in r[0].detail
+    assert "sandbox project" in r[1].detail
+    out, p, fails = play(d)
+    assert fails == 1 and "nothing was run" in out
+    assert not list(tmp_path.iterdir())  # not even cleanup ran
+
+
+def test_offline_skips_requires_setup_cleanup_and_keep(tmp_path):
+    d = demo(f"""
+requires: ["false"]
+setup: [touch {tmp_path}/setup]
+cleanup: [touch {tmp_path}/cleanup]
+steps:
+  - run: touch {tmp_path}/step
+    recorded_output: done
+""")
+    _, _, fails = play(d, offline=True)
+    assert fails == 0 and not list(tmp_path.iterdir())
+    d2 = demo(f"cleanup: [touch {tmp_path}/cleanup]\nsteps: [echo hi]\n")
+    play(d2, keep=True)
+    assert not (tmp_path / "cleanup").exists()
+    play(d2)
+    assert (tmp_path / "cleanup").exists()
+
+
+def test_verify_runs_after_steps_live_only(tmp_path):
+    d = demo(f"""
+steps:
+  - run: touch {tmp_path}/made
+    recorded_output: ok
+verify:
+  - run: ls {tmp_path}
+    expect_output: made
+  - run: "true"
+    expect_output: never-there
+""")
+    r = rehearse(d)
+    assert [x.status for x in r] == ["ok", "ok", "fail"] and r[2].label.startswith("verify:")
+    _, p, fails = play(d)
+    assert fails == 1 and any("verify" in w for w in p.warnings)
+    _, _, fails = play(d, offline=True)
+    assert fails == 0
+
+
+def test_cleanup_errors_are_ignored(tmp_path):
+    d = demo(f"cleanup: ['exit-code-127-here', 'touch {tmp_path}/second']\nsteps: [echo hi]\n")
+    rehearse(d)
+    assert (tmp_path / "second").exists()
+
+
+def test_redact_masks_live_and_recorded_output():
+    d = demo("""
+settings:
+  redact:
+    - 'tok-[a-z0-9]+'
+steps:
+  - run: echo "token is tok-abc123"
+  - run: live-only
+    execute: false
+    output: "again tok-zzz9"
+""")
+    out, _, _ = play(d)
+    assert "tok-abc123" not in out and "token is ****" in out
+    assert "again ****" in out
+    d2 = demo("settings: {redact: {'(user)=\\w+': '\\1=<you>'}}\nsteps: [echo user=anand]\n")
+    out2, _, _ = play(d2)
+    assert "user=<you>" in out2
+
+
+def test_stop_on_failure_setting():
+    d = demo("settings: {stop_on_failure: true}\nsteps: ['false', echo never]\n")
+    r = rehearse(d)
+    assert len(r) == 1 and r[0].status == "fail"
+
+
+@pytest.mark.parametrize("bad", [
+    "steps: [{run: ls, capture: '1bad'}]",
+    "steps: [{run: ls, execute: false, output: x, retry: 5}]",
+    "steps: [{say: hi, retry: 5}]",
+    "requires: [{run: ls, env: X}]",
+    "requires: [{env: [OK, '1bad']}]",
+    "settings: {redact: ['(']}\nsteps: [ls]",
+])
+def test_invalid_primitives(bad):
+    with pytest.raises(DemoError):
+        parse_demo(bad)
+
+
+def test_commands_that_reenable_echo_dont_leak_into_output():
+    with Shell() as sh:
+        sh.run("stty echo")
+        r = sh.run("echo visible")
+        assert r.output.strip() == "visible"
+        assert "__SR_" not in r.output
+        assert sh.run("(exit 3)").exit_code == 3
+
+
+def test_requires_env_list(monkeypatch):
+    monkeypatch.setenv("SR_A", "1")
+    d = demo("requires: [{env: [SR_A, SR_SURELY_UNSET_B]}]\nsteps: [echo hi]\n")
+    r = rehearse(d)
+    assert r[0].status == "fail" and "$SR_A and $SR_SURELY_UNSET_B must be set" in r[0].detail
+    monkeypatch.setenv("SR_SURELY_UNSET_B", "2")
+    assert rehearse(demo("requires: [{env: [SR_A, SR_SURELY_UNSET_B]}]\nsteps: [echo hi]\n"))[0].status == "ok"

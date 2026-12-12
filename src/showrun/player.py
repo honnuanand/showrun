@@ -15,6 +15,7 @@ from rich.table import Table
 from rich.text import Text
 
 from . import keys as K
+from .engine import export_offline, keep_requested, redact, run_step, unmet_requirements
 from .model import Demo, Step
 from .notes import NotesPublisher
 from .shell import Result, Shell
@@ -52,6 +53,8 @@ class Player:
         rng: Optional[random.Random] = None,
         sleep: Callable[[float], None] = time.sleep,
         on_step: Optional[Callable[[int, Step], None]] = None,
+        keep: bool = False,
+        stop_on_failure: bool = False,
     ):
         self.demo = demo
         self.s = demo.settings
@@ -69,7 +72,11 @@ class Player:
         self.on_step = on_step
         self.shell: Optional[Shell] = None
         self.results: List[Optional[Result]] = [None] * len(demo.steps)
+        self.failed: set = set()
         self.warnings: List[str] = []
+        self.keep = keep_requested(keep)
+        self.stop_on_failure = stop_on_failure
+        self.blocked = False  # a requirement wasn't met, so nothing ran
 
     # ------------------------------------------------------------------ io
     @property
@@ -91,17 +98,33 @@ class Player:
             except Exception:
                 pass
             try:
-                for cmd in self.demo.setup:
-                    r = self.shell.run(cmd)
-                    if r.exit_code != 0:
-                        self._warn(f"setup command failed (exit {r.exit_code}): {cmd}")
+                # Offline runs touch nothing outside the shell: requires, setup and cleanup
+                # are skipped (hidden steps still run, for local things like `cd`).
+                unmet = [] if self.offline else unmet_requirements(self.demo, self.shell)
+                if unmet:
+                    self.blocked = True
+                    for msg in unmet:
+                        self._warn(f"requirement not met: {msg}")
+                    self.console.print("[red]nothing was run.[/]")
+                    return 1
+                if not self.offline:
+                    for cmd in self.demo.setup:
+                        r = self.shell.run(cmd, timeout=self.s.timeout)
+                        if r.exit_code != 0:
+                            self._warn(f"setup command failed (exit {r.exit_code}): {cmd}")
                 failures = self._loop()
+                if not self.offline and self.index >= len(self.demo.steps):
+                    failures += self._verify()
             except (Quit, KeyboardInterrupt):
                 self.console.print("\n[dim]demo stopped.[/]")
             finally:
                 try:
-                    for cmd in self.demo.cleanup:
-                        self.shell.run(cmd, timeout=30)
+                    if not (self.offline or self.keep or self.blocked):
+                        for cmd in self.demo.cleanup:
+                            try:
+                                self.shell.run(cmd, timeout=max(30, self.s.timeout or 0))
+                            except Exception:
+                                pass
                 finally:
                     self.shell.close()
                     self.notes.finish()
@@ -122,8 +145,20 @@ class Player:
                 self.index = outcome
             else:
                 self.index = i + 1
-        return sum(1 for i, r in enumerate(self.results)
-                   if r is not None and not steps[i].exit_ok(r.exit_code))
+            if self.stop_on_failure and i in self.failed:
+                self._warn(f"stopped after step {i + 1} failed")
+                break
+        return len(self.failed)
+
+    def _verify(self) -> int:
+        """Run `verify` checks quietly; returns how many failed."""
+        failed = 0
+        for v in self.demo.verify:
+            outcome = run_step(self.shell, v, self.s.timeout, sleep=self.sleep)
+            if outcome.problems:
+                failed += 1
+                self._warn(f"verify `{v.label()}`: " + "; ".join(outcome.problems))
+        return failed
 
     def _prev_visible(self, i: int) -> int:
         j = i - 1
@@ -285,7 +320,7 @@ class Player:
         return text
 
     def _type(self, step: Step, instant: bool = False) -> None:
-        text = self._styled(step.run.rstrip("\n"))
+        text = self._styled(redact(step.run, self.s).rstrip("\n"))
         speed = self.s.typing_speed if step.speed is None else step.speed
         typo_rate = self.s.typo_rate if step.typos is None else (step.typos and max(self.s.typo_rate, 0.03))
         if not step.type or speed == 0:
@@ -333,6 +368,7 @@ class Player:
         return None
 
     def _execute(self, step: Step, i: int, silent: bool = False) -> None:
+        self.failed.discard(i)
         canned = self._canned(step)
         if canned is not None:
             if not silent and canned:
@@ -340,6 +376,9 @@ class Player:
                 if not canned.endswith("\n"):
                     self.write("\r\n")
             self.results[i] = Result(0, canned, 0.0)
+            if self.offline:
+                export_offline(step, self.shell)
+                self._note_capture(step, silent)
             return
 
         if step.background and self.offline:
@@ -357,28 +396,36 @@ class Player:
 
         timeout = step.timeout or self.s.timeout
         state = {"tail": "", "any": False}
-        highlighter = _LineHighlighter(step.highlight, self.s.highlight_style, self.console) if step.highlight else None
+        filtered = bool(step.highlight or self.s.redact_rules())
+        out = _LineHighlighter(step.highlight, self.s.highlight_style, self.console,
+                               lambda t: redact(t, self.s)) if filtered else None
 
         def on_output(chunk: str) -> None:
             if silent:
                 return
             state["any"] = True
             state["tail"] = (state["tail"] + chunk)[-2:]
-            if highlighter:
-                highlighter.feed(chunk)
+            if out:
+                out.feed(chunk)
             else:
                 self.write(chunk)
 
-        res = self.shell.run(step.run, on_output=on_output, timeout=timeout)
-        if highlighter:
-            highlighter.flush()
+        if step.retry and not silent:
+            status = self.console.status(f"[dim]waiting until this works (up to {step.retry:g}s)…[/]",
+                                         spinner="dots")
+            with status:
+                outcome = run_step(self.shell, step, timeout, sleep=self.sleep)
+            on_output(outcome.result.output)
+        else:
+            outcome = run_step(self.shell, step, timeout, on_output=on_output, sleep=self.sleep)
+        res = outcome.result
+        if out:
+            out.flush()
         if not silent and state["any"] and not state["tail"].endswith("\n"):
             self.write("\r\n")
         self.results[i] = res
 
-        failed = res.timed_out or not step.exit_ok(res.exit_code) or (
-            step.expect_output and not re.search(step.expect_output, _strip_ansi(res.output), re.M))
-        if failed and self.fallback and step.recorded_output is not None:
+        if outcome.problems and self.fallback and step.recorded_output is not None:
             if not silent:
                 self.console.print(self._dim_markup("↺ live run didn't go to plan, here's the recorded run:"))
                 self._emit_output(step, step.recorded_output.replace("\n", "\r\n"))
@@ -386,16 +433,23 @@ class Player:
             self.results[i] = Result(0, step.recorded_output, res.duration)
             return
 
-        if res.timed_out:
-            self._warn(f"step {i + 1} timed out after {timeout}s", silent)
-        elif not step.exit_ok(res.exit_code):
-            self._warn(f"step {i + 1} exited with {res.exit_code}", silent)
-        if step.expect_output and not re.search(step.expect_output, _strip_ansi(res.output), re.M):
-            self._warn(f"step {i + 1} output didn't match /{step.expect_output}/", silent)
+        if outcome.problems:
+            self.failed.add(i)
+        else:
+            self._note_capture(step, silent)
+        for problem in outcome.problems:
+            self._warn(f"step {i + 1}: {problem}", silent)
+
+    def _note_capture(self, step: Step, silent: bool) -> None:
+        """Tell the audience where a $NAME used by later steps came from."""
+        if step.capture and not silent:
+            names = ", ".join("$" + name for name, _ in step.captures())
+            self.console.print(self._dim_markup(f"↳ saved as {names}"))
 
     def _emit_output(self, step: Step, text: str) -> None:
-        if step.highlight:
-            h = _LineHighlighter(step.highlight, self.s.highlight_style, self.console)
+        if step.highlight or self.s.redact_rules():
+            h = _LineHighlighter(step.highlight, self.s.highlight_style, self.console,
+                                 lambda t: redact(t, self.s))
             h.feed(text)
             h.flush()
         else:
@@ -410,6 +464,7 @@ class Player:
             with self.console.status(f"[dim]waiting for: {step.wait_for}[/]", spinner="dots"):
                 ok = self.shell.wait_for(step.wait_for, step.wait_timeout)
         if not ok:
+            self.failed.add(self.index)
             self._warn(f"gave up waiting for `{step.wait_for}` after {step.wait_timeout}s", silent)
 
     # ------------------------------------------------------------- helpers
@@ -437,10 +492,12 @@ def _strip_ansi(s: str) -> str:
 class _LineHighlighter:
     """Buffers output by line and highlights regex matches (keeps original ANSI colours)."""
 
-    def __init__(self, patterns: List[str], style: str, console: Console):
+    def __init__(self, patterns: List[str], style: str, console: Console,
+                 transform: Optional[Callable[[str], str]] = None):
         self.patterns = [re.compile(p) for p in patterns]
         self.style = style
         self.console = console
+        self.transform = transform
         self.buf = ""
 
     def feed(self, chunk: str) -> None:
@@ -455,6 +512,8 @@ class _LineHighlighter:
             self.buf = ""
 
     def _line(self, line: str, newline: bool) -> None:
+        if self.transform:
+            line = self.transform(line)
         text = Text.from_ansi(line)
         hit = False
         for p in self.patterns:

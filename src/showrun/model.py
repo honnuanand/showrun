@@ -11,6 +11,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 VAR_PATTERN = re.compile(r"\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}")
+SHELL_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
 class DemoError(Exception):
@@ -32,6 +33,24 @@ class Settings(BaseModel):
     typo_rate: float = Field(0.0, ge=0, le=0.3, description="Chance per letter of a fake typo.")
     timeout: Optional[float] = Field(None, gt=0, description="Default per-step timeout (s).")
     highlight_style: str = "bold black on yellow"
+    # Regexes whose matches are masked wherever output is shown or saved: a list (masked as
+    # "****") or a mapping of regex -> replacement (backreferences allowed).
+    redact: Union[List[str], Dict[str, str]] = Field(default_factory=list)
+    stop_on_failure: bool = False  # check/render stop at the first failing step
+
+    @model_validator(mode="after")
+    def _check_redact(self) -> "Settings":
+        for pat in self.redact_rules():
+            try:
+                re.compile(pat[0])
+            except re.error as e:
+                raise ValueError(f"bad redact regex {pat[0]!r}: {e}")
+        return self
+
+    def redact_rules(self) -> List[tuple]:
+        if isinstance(self.redact, dict):
+            return list(self.redact.items())
+        return [(p, "****") for p in self.redact]
 
 
 class Step(BaseModel):
@@ -68,6 +87,13 @@ class Step(BaseModel):
     wait_for: Optional[str] = None         # poll until this command exits 0
     wait_timeout: float = Field(30, gt=0)
     recorded_output: Optional[str] = None  # captured by `showrun record`; used by --offline
+    # Re-run (quietly) until the step passes: exit code ok and expect_output matched.
+    # Only the final attempt's output is shown. For "wait until the build is done" steps.
+    retry: Optional[float] = Field(None, gt=0, description="Keep trying for this many seconds.")
+    retry_every: float = Field(5, gt=0, description="Seconds between attempts.")
+    # Save output into shell variables for later steps: NAME (last line of output) or
+    # {NAME: regex} (first group, or the whole match).
+    capture: Optional[Union[str, Dict[str, str]]] = None
 
     @model_validator(mode="before")
     @classmethod
@@ -96,7 +122,24 @@ class Step(BaseModel):
             raise ValueError("'output' (canned output) requires execute: false")
         if self.hidden and not self.run:
             raise ValueError("hidden steps need a 'run' command")
+        if (self.retry or self.capture) and not (self.run and self.execute and not self.background):
+            raise ValueError("retry and capture need a 'run' command that executes (not background)")
+        for name, pat in self.captures():
+            if not SHELL_NAME.match(name):
+                raise ValueError(f"capture name {name!r} must be a shell variable name")
+            if pat:
+                try:
+                    re.compile(pat)
+                except re.error as e:
+                    raise ValueError(f"bad capture regex {pat!r}: {e}")
         return self
+
+    def captures(self) -> List[tuple]:
+        if not self.capture:
+            return []
+        if isinstance(self.capture, str):
+            return [(self.capture, None)]
+        return list(self.capture.items())
 
     @property
     def visible(self) -> bool:
@@ -116,15 +159,57 @@ class Step(BaseModel):
         return "pause"
 
 
+class Requirement(BaseModel):
+    """Something that must hold before the demo touches anything: a command that must
+    exit 0 (`run`) or an environment variable that must be set (`env`)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    run: Optional[str] = None
+    env: Optional[Union[str, List[str]]] = None  # one name or a list; each must be set
+    message: Optional[str] = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce(cls, data: Any) -> Any:
+        return {"run": data} if isinstance(data, str) else data
+
+    @model_validator(mode="after")
+    def _check(self) -> "Requirement":
+        if bool(self.run) == bool(self.env):
+            raise ValueError("a requirement is either a command (run) or an environment variable (env)")
+        for name in self.env_names():
+            if not SHELL_NAME.match(name):
+                raise ValueError(f"env {name!r} must be an environment variable name")
+        return self
+
+    def env_names(self) -> List[str]:
+        if not self.env:
+            return []
+        return [self.env] if isinstance(self.env, str) else list(self.env)
+
+    def describe(self) -> str:
+        if self.message:
+            return self.message
+        if self.env:
+            return " and ".join("$" + n for n in self.env_names()) + " must be set"
+        return f"`{self.run}` failed"
+
+
 class Demo(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     title: Optional[str] = None
     settings: Settings = Field(default_factory=Settings)
     vars: Dict[str, Any] = Field(default_factory=dict)
+    # Checked before setup on live runs; if one fails, nothing runs (not even cleanup).
+    requires: List[Requirement] = Field(default_factory=list)
     setup: List[str] = Field(default_factory=list)
     cleanup: List[str] = Field(default_factory=list)
     steps: List[Step]
+    # Checks run quietly after the last step on live runs (never offline), before cleanup.
+    # For tests: "the app really is gone", "the record exists". Same options as a step.
+    verify: List[Step] = Field(default_factory=list)
 
     @model_validator(mode="before")
     @classmethod
@@ -133,7 +218,17 @@ class Demo(BaseModel):
         if isinstance(data, dict) and isinstance(data.get("steps"), list):
             data = dict(data)
             data["steps"] = [{"run": s} if isinstance(s, str) else s for s in data["steps"]]
+        if isinstance(data, dict) and isinstance(data.get("verify"), list):
+            data = dict(data)
+            data["verify"] = [{"run": s} if isinstance(s, str) else s for s in data["verify"]]
         return data
+
+    @model_validator(mode="after")
+    def _check_verify(self) -> "Demo":
+        for v in self.verify:
+            if not v.run or not v.execute or v.background:
+                raise ValueError("verify entries need a 'run' command that executes (not background)")
+        return self
 
 
 def substitute(text: str, variables: Dict[str, Any]) -> str:
@@ -173,7 +268,7 @@ def parse_demo(text: str, overrides: Optional[Dict[str, str]] = None, base_dir: 
     variables.update(overrides or {})
     raw["vars"] = variables
 
-    for section in ("steps", "setup", "cleanup", "settings", "title"):
+    for section in ("steps", "verify", "requires", "setup", "cleanup", "settings", "title"):
         if section in raw:
             raw[section] = _sub_all(raw[section], variables)
 

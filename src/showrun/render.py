@@ -34,7 +34,7 @@ class RenderResult:
 
 
 def render_cast(demo: Demo, path: str, *, offline: bool = False, delay: float = 1.0,
-                width: int = 100, height: int = 30, seed: int = 7) -> RenderResult:
+                width: int = 100, height: int = 30, seed: int = 7, keep: bool = False) -> RenderResult:
     """Play *demo* unattended, pressing Enter after *delay* seconds, and record it to *path*.
 
     Typing, typos and output timing are real, so the cast looks like a live presentation.
@@ -43,7 +43,8 @@ def render_cast(demo: Demo, path: str, *, offline: bool = False, delay: float = 
     console = Console(file=tee, force_terminal=True, color_system="truecolor", highlight=False,
                       width=width, height=height)
     player = Player(demo, console=console, keys=AutoKeys(delay), offline=offline,
-                    rng=random.Random(seed), on_step=lambda i, st: tee.marker(st.label()))
+                    rng=random.Random(seed), on_step=lambda i, st: tee.marker(st.label()),
+                    keep=keep, stop_on_failure=demo.settings.stop_on_failure)
     try:
         failures = player.play()
     finally:

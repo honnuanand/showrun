@@ -3,4 +3,4 @@
 from .model import Demo, Settings, Step, load_demo
 
 __all__ = ["Demo", "Settings", "Step", "load_demo"]
-__version__ = "0.1.0"
+__version__ = "0.2.0"

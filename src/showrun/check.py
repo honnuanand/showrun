@@ -2,15 +2,14 @@
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass
 from typing import List, Optional
 
 from rich.console import Console
 from rich.table import Table
 
+from .engine import keep_requested, redact, run_step, strip_ansi, unmet_requirements
 from .model import Demo
-from .player import _strip_ansi
 from .shell import Shell
 
 
@@ -23,11 +22,20 @@ class CheckResult:
     duration: float = 0.0
 
 
-def rehearse(demo: Demo, shell: Optional[Shell] = None, stop_on_fail: bool = False) -> List[CheckResult]:
+def rehearse(demo: Demo, shell: Optional[Shell] = None, stop_on_fail: bool = False,
+             keep: bool = False) -> List[CheckResult]:
     s = demo.settings
+    stop_on_fail = stop_on_fail or s.stop_on_failure
     sh = shell or Shell(s.shell, cwd=s.cwd, env=s.env)
     results: List[CheckResult] = []
+    blocked = False
     try:
+        unmet = unmet_requirements(demo, sh)
+        if unmet:
+            blocked = True
+            for msg in unmet:
+                results.append(CheckResult(0, "requires", "fail", msg + " (nothing was run)"))
+            return results
         for cmd in demo.setup:
             r = sh.run(cmd, timeout=s.timeout)
             if r.exit_code != 0:
@@ -39,21 +47,18 @@ def rehearse(demo: Demo, shell: Optional[Shell] = None, stop_on_fail: bool = Fal
                 continue
             if not step.run and not step.wait_for:
                 continue
-            problems = []
+            problems: List[str] = []
             dur = 0.0
             if step.run and step.background:
-                pid, log = sh.start_background(step.run)
+                sh.start_background(step.run)
             elif step.run:
-                r = sh.run(step.run, timeout=step.timeout or s.timeout)
-                dur = r.duration
-                if r.timed_out:
-                    problems.append(f"timed out after {step.timeout or s.timeout}s")
-                elif not step.exit_ok(r.exit_code):
-                    problems.append(f"exit {r.exit_code} (expected {step.expect_exit})")
-                if step.expect_output and not re.search(step.expect_output, _strip_ansi(r.output), re.M):
-                    problems.append(f"output missing /{step.expect_output}/")
+                outcome = run_step(sh, step, s.timeout)
+                dur = outcome.result.duration
+                problems = list(outcome.problems)
+                if outcome.attempts > 1 and not problems:
+                    label += f" (attempt {outcome.attempts})"
                 if problems:
-                    tail = _strip_ansi(r.output).strip().splitlines()[-3:]
+                    tail = redact(strip_ansi(outcome.result.output), s).strip().splitlines()[-3:]
                     if tail:
                         problems.append("… " + " | ".join(tail))
             if step.wait_for and not sh.wait_for(step.wait_for, step.wait_timeout):
@@ -61,12 +66,19 @@ def rehearse(demo: Demo, shell: Optional[Shell] = None, stop_on_fail: bool = Fal
             results.append(CheckResult(n, label, "fail" if problems else "ok", "; ".join(problems), dur))
             if problems and stop_on_fail:
                 break
+        else:
+            for v in demo.verify:
+                outcome = run_step(sh, v, s.timeout)
+                label = "verify: " + v.label() + (f" (attempt {outcome.attempts})" if outcome.attempts > 1 else "")
+                results.append(CheckResult(0, label, "fail" if outcome.problems else "ok",
+                                           "; ".join(outcome.problems), outcome.result.duration))
     finally:
-        for cmd in demo.cleanup:
-            try:
-                sh.run(cmd, timeout=30)
-            except Exception:
-                pass
+        if not (blocked or keep_requested(keep)):
+            for cmd in demo.cleanup:
+                try:
+                    sh.run(cmd, timeout=max(30, s.timeout or 0))
+                except Exception:
+                    pass
         if shell is None:
             sh.close()
     return results

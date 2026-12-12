@@ -65,14 +65,23 @@ def demo_format() -> str:
 
     return json.dumps({
         "top_level": {"title": "str", "settings": "mapping (see settings)", "vars": "mapping; use as {{name}}",
-                      "setup": "list of commands run silently before step 1",
-                      "cleanup": "list of commands that always run at the end", "steps": "list of steps"},
+                      "requires": "list of checks (command string, {env: NAME} or {run, message}) run first on "
+                                  "live runs; if one fails nothing runs, not even cleanup",
+                      "setup": "list of commands run silently before step 1 (skipped offline)",
+                      "cleanup": "list of commands run at the end, errors ignored (skipped offline or with --keep)",
+                      "steps": "list of steps",
+                      "verify": "list of steps (or command strings) run quietly after the last step on live "
+                                "runs, never offline; failures count. For test assertions."},
         "settings": fields(Settings),
         "step": fields(Step),
         "notes": ["A step can be a plain string, which means `run: <string>`.",
                   "execute: false + output: shows canned output without running the command.",
                   "background: true + wait_for: <cmd> starts a service and waits until <cmd> exits 0.",
-                  "expect_output is a regex checked by check_demo; expect_exit may be an int or 'any'."],
+                  "expect_output is a regex checked by check_demo; expect_exit may be an int or 'any'.",
+                  "retry: N re-runs a step quietly until it passes (exit + expect_output) for up to N seconds; "
+                  "only the passing output is shown. Use it instead of a separate wait_for step.",
+                  "capture: NAME (last output line) or {NAME: regex} exports a shell variable for later steps.",
+                  "settings.redact masks regex matches in commands and output."],
         "example": files("showrun").joinpath("starter.yaml").read_text(),
     }, indent=2)
 

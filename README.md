@@ -93,7 +93,8 @@ present:
 
 - `showrun play demo.yaml` runs everything live.
 - `showrun play demo.yaml --offline` shows the recordings and runs nothing that has one
-  (background services and `wait_for` are skipped). It's for bad wifi or no cluster.
+  (background services, `wait_for`, `requires`, `setup` and `cleanup` are skipped; hidden
+  steps still run, for local things like `cd`). It's for bad wifi or no cluster.
 - `showrun play demo.yaml --fallback` runs live, but if a step fails, times out or misses
   `expect_output`, it says so and shows the recorded run instead.
 
@@ -112,10 +113,20 @@ settings:
   shell: bash             # or zsh
   cwd: ./project          # relative to the YAML file
   env: {KUBECONFIG: ./kc}
+  redact: ['tok-[a-z0-9]+']   # masked as **** in commands and output (or {regex: replacement})
+  stop_on_failure: false  # check/render stop at the first failing step
 vars:                     # {{name}}; override with -v name=x or SHOWRUN_VAR_NAME
   ns: demo
+requires:                 # live runs only; if one fails nothing runs, not even cleanup
+  - kubectl config current-context | grep -q kind-demo
+  - env: GITHUB_TOKEN     # must be set (or a list: env: [A, B])
+  - run: kubectl get ns {{ns}}
+    message: create the {{ns}} namespace first
 setup:   [kubectl create ns {{ns}}]     # silent, before step 1
-cleanup: [kubectl delete ns {{ns}}]     # always runs
+cleanup: [kubectl delete ns {{ns}}]     # runs at the end (errors ignored); --keep skips it
+verify:                                 # quiet checks after the last step, live runs only
+  - run: kubectl get ns {{ns}} -o name
+    expect_output: namespace/{{ns}}
 steps:
   - kubectl get pods -n {{ns}}          # plain string = run it
   - run: export TOKEN=$(./get-token)
@@ -128,6 +139,13 @@ steps:
     expect_output: configured           # checked by `check`, warned live
     expect_exit: 0                      # or "any"
     timeout: 30
+  - run: kubectl get deploy web          # waits: re-runs quietly until it passes,
+    expect_output: "1/1"                # then shows the passing output
+    retry: 300                          # give up after 300s
+    retry_every: 5
+  - run: kubectl get svc web -o jsonpath='{.status.loadBalancer.ingress[0].ip}'
+    capture: WEB_IP                     # later steps use $WEB_IP; or {NAME: regex}
+  - run: curl -s http://$WEB_IP/
   - run: ./server --port 8080
     background: true
     wait_for: curl -sf localhost:8080/health
